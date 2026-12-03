@@ -1009,6 +1009,50 @@ Commit::commitInsts()
 
                 changedROBNumEntries[tid] = true;
 
+                // ---- SpaceSpec: WFC promotion ----
+                //
+                // A load at the commit head is architecturally dead, so the
+                // line it fetched speculatively may now become resident in
+                // L1-D.  Anything younger is still speculative and stays in the
+                // shadow.  This is the only place a shadowed line ever
+                // reaches the real cache.
+                if (cpu->shadowCache && head_inst->isLoad()) {
+                    cpu->shadowCache->promote(head_inst->seqNum);
+                }
+
+                // ---- EgDiff (ISCA 2026): commit-stage distance polling ----
+                // The Prediction Table is written only here.  This is what
+                // preserves the trained entry across branch squashes and what
+                // makes the NVQ (not the speculative queue) hold the value of
+                // an already-committed load.
+                if (cpu->lvp && cpu->lvp->isEnabled() &&
+                    cpu->lvp->isEgDiff() && head_inst->isLoad() &&
+                    head_inst->numDestRegs() > 0) {
+                    // The load has committed: any outstanding publish for it
+                    // is pointless and must not fire, because its physical
+                    // destination may be freed and re-allocated as soon as a
+                    // later writer of the same architectural register commits.
+                    iewStage->lvpCancelPendingUpTo(head_inst->seqNum);
+
+                    if (head_inst->fault == NoFault) {
+                        ThreadID ltid = head_inst->threadNumber;
+                        RegVal committedVal = 0;
+                        if (head_inst->numDestRegs() > 0) {
+                            PhysRegIdPtr destReg =
+                                head_inst->renamedDestIdx(0);
+                            if (destReg && !destReg->is(InvalidRegClass))
+                                committedVal = cpu->getReg(destReg, ltid);
+                        }
+                        cpu->lvp->commitLoad(head_inst->seqNum,
+                                             head_inst->pcState().instAddr(),
+                                             committedVal);
+                    } else {
+                        // Faulting load: do not train the table, but still pop
+                        // its speculative GVQ slot so it cannot linger.
+                        cpu->lvp->retireLoad(head_inst->seqNum);
+                    }
+                }
+
                 // Set the doneSeqNum to the youngest committed instruction.
                 toIEW->commitInfo[tid].doneSeqNum = head_inst->seqNum;
 
@@ -1096,6 +1140,33 @@ Commit::commitInsts()
                         head_inst->pcState(), tid ,head_inst->seqNum);
                 break;
             }
+        }
+        // ---- SpaceSpec: retirement watermark sweep ----
+        //
+        // Promotion above handles the ordinary case, but it cannot handle a
+        // fill that arrives *after* its owner has already been resolved.  A
+        // load can miss, be squashed by a branch before its fill returns, and
+        // the fill still completes: gem5's MSHRs have no notion of squashed
+        // targets, so serviceMSHRTargets() delivers it regardless.  That late
+        // fill is captured against a sequence number that will never commit and
+        // was never covered by the squash that already ran.  Left alone, the
+        // entry is stranded: it is owned by a dead load, so no promote() will
+        // ever match it, while a later access to the same line refreshes it and
+        // keeps the dead owner.  The line then never reaches L1 and every
+        // access to it re-fetches, without bound -- the livelock that ended the
+        // first implementation.
+        //
+        // Sweeping by the retirement watermark closes that: anything whose
+        // owner is older than what has committed is dead by definition, whether
+        // it committed, was squashed, or was squashed before its fill landed.
+        //
+        // This runs after the promotion above, so a line belonging to an
+        // instruction committed this cycle is installed before the sweep can
+        // reach it.  Entries the sweep does remove were redundant: a line
+        // already resident, or one whose owner committed without needing it.
+        if (cpu->shadowCache) {
+            cpu->shadowCache->retireThrough(lastCommitedSeqNum[tid] + 1,
+                                            cpu->getContext(tid)->contextId());
         }
     }
 

@@ -54,8 +54,11 @@
 #include "cpu/timebuf.hh"
 #include "debug/Activity.hh"
 #include "debug/Drain.hh"
+#include "debug/EgDiff.hh"
 #include "debug/IEW.hh"
+#include "debug/LVP.hh"
 #include "params/BaseO3CPU.hh"
+#include "sim/eventq.hh"
 
 namespace gem5
 {
@@ -446,6 +449,11 @@ IEW::squash(ThreadID tid)
     ldstQueue.squash(fromCommit->commitInfo[tid].doneSeqNum, tid);
     updatedQueues = true;
 
+    // Drop any prediction publish that belongs to a squashed instruction.
+    // `doneSeqNum` is the last committed instruction, so everything younger
+    // is leaving the pipeline.
+    lvpCancelPendingFrom(fromCommit->commitInfo[tid].doneSeqNum);
+
     // Clear the skid buffer in case it has any data in it.
     DPRINTF(IEW,
             "Removing skidbuffer instructions until "
@@ -494,8 +502,186 @@ IEW::squashDueToBranch(const DynInstPtr& inst, ThreadID tid)
 }
 
 void
+IEW::lvpPublish(const DynInstPtr &inst, RegVal value, ThreadID tid, bool wake,
+                bool deferred)
+{
+    // A delayed publish must not touch an instruction that has left the ROB:
+    // its physical destination may already have been recycled.  It must also
+    // not overwrite an actual value that the load has already written back:
+    // gem5 does not call setCompleted() for loads (only stores and the
+    // commit-time fault path), so use the EgDiff verification flag, which is
+    // set in the LSQ exactly when the load's real value has been captured.
+    // The immediate (latency 0) path runs at dispatch and bypasses this.
+    if (!inst || !inst->isInROB() || inst->isSquashed() ||
+        inst->isCompleted() || inst->isCommitted() ||
+        inst->lvpIsVerified()) {
+        if (inst && inst->lvpPredictionPending())
+            inst->clearLVPPredictionPending();
+        return;
+    }
+
+    // A deferred prediction becomes valid exactly when it becomes visible.
+    // Doing this here (rather than when the base completed) guarantees that
+    // verification can never observe a prediction that was never delivered.
+    if (deferred && cpu->lvp)
+        cpu->lvp->publishDeferred(inst->seqNum);
+
+    if (inst->numDestRegs() > 0) {
+        PhysRegIdPtr destReg = inst->renamedDestIdx(0);
+        if (destReg && !destReg->is(InvalidRegClass) &&
+            !destReg->isPinned()) {
+            cpu->setReg(destReg, value, tid);
+            scoreboard->setReg(destReg);
+        }
+    }
+
+    inst->setLVPPrediction(lvp::LVPClassification::Constant, value);
+
+    DPRINTF(EgDiff, "[tick:%llu] publish PC %#x sn:%llu val %#x%s\n",
+            curTick(), inst->pcState().instAddr(), inst->seqNum, value,
+            deferred ? " (deferred)" : "");
+
+    if (wake) {
+        // Wake only the register dependents; the load itself still executes
+        // and verifies normally in the load queue.
+        instQueue.wakeRegDependents(inst.get(), /*isDeferred=*/true);
+    }
+}
+
+void
+IEW::lvpSchedule(const DynInstPtr &inst, RegVal value, ThreadID tid,
+                 unsigned latency, bool wake, bool deferred)
+{
+    if (!inst)
+        return;
+
+    if (latency == 0) {
+        // Legacy immediate path (used by all existing gates).  Do not apply
+        // the isInROB() filter here: dispatch has not necessarily installed
+        // the ROB entry yet.
+        if (deferred && cpu->lvp)
+            cpu->lvp->publishDeferred(inst->seqNum);
+
+        if (inst->numDestRegs() > 0) {
+            PhysRegIdPtr destReg = inst->renamedDestIdx(0);
+            // The legacy normal path did not skip a pinned destination; the
+            // deferred path did.  Preserve that distinction.
+            if (destReg && !destReg->is(InvalidRegClass) &&
+                (!wake || !destReg->isPinned())) {
+                cpu->setReg(destReg, value, tid);
+                scoreboard->setReg(destReg);
+            }
+        }
+        inst->setLVPPrediction(lvp::LVPClassification::Constant, value);
+        if (wake) {
+            instQueue.wakeRegDependents(inst.get(), /*isDeferred=*/true);
+        }
+        return;
+    }
+
+    // Latency > 0: the value is computed now but must not become visible
+    // until `latency` cycles have elapsed.  In particular the instruction's
+    // IQ destination must stay not-ready (see InstructionQueue::
+    // addToProducers) or dependents would consume stale PRF data.
+    inst->setLVPPredictionPending();
+
+    LVPPendingPublish &p = lvpPending[inst->seqNum];
+    p.inst = inst;
+    p.value = value;
+    p.tid = tid;
+    p.wake = wake;
+    p.deferred = deferred;
+    p.readyTick = cpu->clockEdge(Cycles(latency));
+
+    DPRINTF(EgDiff, "[tick:%llu] schedule-publish PC %#x sn:%llu val %#x "
+            "at %llu (+%u%s)\n", curTick(), inst->pcState().instAddr(),
+            inst->seqNum, value, p.readyTick, latency,
+            deferred ? " deferred" : "");
+}
+
+void
+IEW::lvpCancelPendingUpTo(InstSeqNum seqNum)
+{
+    for (auto it = lvpPending.begin(); it != lvpPending.end(); ) {
+        if (it->first <= seqNum) {
+            if (it->second.inst &&
+                it->second.inst->lvpPredictionPending())
+                it->second.inst->clearLVPPredictionPending();
+            DPRINTF(EgDiff, "[tick:%llu] cancel-publish sn:%llu\n",
+                    curTick(), it->first);
+            it = lvpPending.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void
+IEW::lvpCancelPendingFrom(InstSeqNum seqNum)
+{
+    for (auto it = lvpPending.begin(); it != lvpPending.end(); ) {
+        if (it->first > seqNum) {
+            if (it->second.inst &&
+                it->second.inst->lvpPredictionPending())
+                it->second.inst->clearLVPPredictionPending();
+            DPRINTF(EgDiff, "[tick:%llu] squash-cancel-publish sn:%llu\n",
+                    curTick(), it->first);
+            it = lvpPending.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void
+IEW::lvpServicePending()
+{
+    if (lvpPending.empty())
+        return;
+
+    // Keep the CPU awake while a publish is outstanding so tick() is called
+    // even if every other pipeline stage happens to be idle.
+    cpu->activityThisCycle();
+
+    const Tick now = curTick();
+    // Collect first: lvpPublish() may insert new entries indirectly.
+    std::vector<InstSeqNum> due;
+    for (const auto &e : lvpPending) {
+        if (e.second.readyTick <= now)
+            due.push_back(e.first);
+    }
+
+    for (InstSeqNum sn : due) {
+        auto it = lvpPending.find(sn);
+        if (it == lvpPending.end())
+            continue;
+        LVPPendingPublish p = it->second;
+        lvpPending.erase(it);
+        lvpPublish(p.inst, p.value, p.tid, p.wake, p.deferred);
+    }
+}
+
+void
+IEW::lvpWakeDeferred(DynInst *inst, RegVal value)
+{
+    ThreadID tid = inst->threadNumber;
+
+    DPRINTF(LVP, "[tid:%i] EgDiff deferred wakeup: PC %s [sn:%llu] -> "
+            "schedule forward val %#x (+%u cycles)\n", tid, inst->pcState(),
+            inst->seqNum, value,
+            cpu->lvp->egdiffDeferredLatencyCycles());
+
+    // Hold a reference so a delayed publish cannot outlive the instruction.
+    DynInstPtr hold(inst);
+    lvpSchedule(hold, value, tid, cpu->lvp->egdiffDeferredLatencyCycles(),
+                /*wake=*/true, /*deferred=*/true);
+}
+
+void
 IEW::squashDueToMemOrder(const DynInstPtr& inst, ThreadID tid)
 {
+    DPRINTF(EgDiff, "[tick:%llu] squash PC %#x sn:%llu\n", curTick(),
+            inst->pcState().instAddr(), inst->seqNum);
     DPRINTF(IEW, "[tid:%i] Memory violation, squashing violator and younger "
             "insts, PC: %s [sn:%llu].\n", tid, inst->pcState(), inst->seqNum);
     // Need to include inst->seqNum in the following comparison to cover the
@@ -973,6 +1159,12 @@ IEW::dispatchInsts(ThreadID tid)
             break;
         }
 
+        // This instruction is actually being dispatched on the correct path.
+        // Count it for EgDiff's lastMisp window (1024 instructions, not fetch
+        // sequence numbers; squashed wrong-path instructions never reach here).
+        if (cpu->lvp && cpu->lvp->isEnabled() && cpu->lvp->isEgDiff())
+            cpu->lvp->dispatchInstruction();
+
         // hardware transactional memory
         // CPU needs to track transactional state in program order.
         const int numHtmStarts = ldstQueue.numHtmStarts(tid);
@@ -1019,6 +1211,84 @@ IEW::dispatchInsts(ThreadID tid)
             add_to_iq = true;
 
             toRename->iewInfo[tid].dispatchedToLQ++;
+
+            // ---- LVP: Predict load value at dispatch ----
+            if (cpu->lvp && cpu->lvp->isEnabled()) {
+                Addr instPC = inst->pcState().instAddr();
+
+                // Data-prefetch-like loads have no destination and produce no
+                // architectural value; they must not allocate GVQ slots or
+                // shift the NVQ distances.
+                if (cpu->lvp->isEgDiff() && inst->numDestRegs() > 0) {
+                    // EgDiff: every candidate load allocates a speculative
+                    // GVQ slot; a value is forwarded only when the base load
+                    // at the trained distance already has a value.
+                    auto result = cpu->lvp->dispatchLoad(
+                        inst->seqNum, instPC, inst.get());
+
+                    if (result.valid) {
+                        // Compute the prediction now, but make it visible only
+                        // after the modelled normal latency.  For latency 0
+                        // this is the historical immediate publish; for
+                        // latency > 0 the instruction must not be marked
+                        // predicted yet, otherwise the IQ marks the
+                        // destination ready at dispatch and consumers read
+                        // stale physical-register data.
+                        const unsigned normalLatency =
+                            cpu->lvp->egdiffLatencyCycles();
+
+                        // A non-zero normal latency needs the consumers to be
+                        // woken when the value actually appears; the
+                        // immediate path historically did not need a wake
+                        // because the IQ was told "ready" at insertion.
+                        lvpSchedule(inst, result.value, tid, normalLatency,
+                                    /*wake=*/normalLatency != 0);
+
+                        DPRINTF(EgDiff, "[tick:%llu] schedule PC %#x "
+                            "[sn:%llu] predicted val %#x (d=%u, +%u cycles)\n",
+                            curTick(), instPC, inst->seqNum, result.value,
+                            result.distance, normalLatency);
+                    }
+                } else {
+                    // effSize is 0 at dispatch (set during execute).
+                    // Pass 0 to skip the size-based eligibility check
+                    // at prediction time; it will be enforced at
+                    // verification time when effSize is known.
+                    unsigned loadSize = 0;
+
+                    auto result = cpu->lvp->predictLoad(
+                        tid, instPC, loadSize);
+
+                    if (result.valid &&
+                        result.classification ==
+                            lvp::LVPClassification::Constant) {
+                        // Store prediction in the instruction
+                        inst->setLVPPrediction(
+                            result.classification,
+                            result.predictedValue);
+
+                        // Forward predicted value to dest register
+                        if (inst->numDestRegs() > 0) {
+                            PhysRegIdPtr destReg =
+                                inst->renamedDestIdx(0);
+                            if (destReg &&
+                                !destReg->is(InvalidRegClass)) {
+                                cpu->setReg(destReg,
+                                    result.predictedValue, tid);
+                                scoreboard->setReg(destReg);
+
+                                DPRINTF(LVP, "[tid:%d] LVP dispatch: "
+                                    "PC %#x [sn:%llu] forwarding "
+                                    "predicted val %#x to %s\n",
+                                    tid, instPC, inst->seqNum,
+                                    result.predictedValue,
+                                    destReg->className());
+                            }
+                        }
+                    }
+                }
+            }
+            // ---- End LVP ----
         } else if (inst->isStore()) {
             DPRINTF(IEW, "[tid:%i] Issue: Memory instruction "
                     "encountered, adding to LSQ.\n", tid);
@@ -1451,6 +1721,11 @@ IEW::tick()
         checkSignalsAndUpdate(tid);
         dispatch(tid);
     }
+
+    // Publish any EgDiff prediction whose latency has now elapsed.  This
+    // runs after squash handling, so an instruction squashed this cycle can
+    // never have its destination written.
+    lvpServicePending();
 
     if (exeStatus != Squashing) {
         executeInsts();

@@ -43,8 +43,10 @@
 
 #include <queue>
 #include <set>
+#include <unordered_map>
 
 #include "base/statistics.hh"
+#include "cpu/inst_seq.hh"
 #include "cpu/o3/comm.hh"
 #include "cpu/o3/dyn_inst_ptr.hh"
 #include "cpu/o3/inst_queue.hh"
@@ -240,16 +242,46 @@ class IEW
         ldstQueue.setLastRetiredHtmUid(tid, htmUid);
     }
 
+    /** Sends commit proper information for a squash due to a memory order
+     * violation. Public so that LSQUnit can trigger LVP misprediction squashes.
+     */
+    void squashDueToMemOrder(const DynInstPtr &inst, ThreadID tid);
+
+    /**
+     * EgDiff deferred prediction wakeup.  Forwards a value to a load that
+     * has already been renamed (so it is already sitting in the issue queue
+     * or load queue): write the value into its destination physical register,
+     * mark it ready on the scoreboard, and wake its register dependents.
+     * Only the register dependency is woken; the load itself still executes
+     * and completes normally in the LQ.
+     */
+    void lvpWakeDeferred(DynInst *inst, RegVal value);
+
+    /** Publish a delayed EgDiff prediction: write the PRF and wake dependents. */
+    void lvpPublish(const DynInstPtr &inst, RegVal value, ThreadID tid,
+                    bool wake, bool deferred = false);
+
+    /** Schedule lvpPublish after `latency` cycles (0 publishes immediately). */
+    void lvpSchedule(const DynInstPtr &inst, RegVal value, ThreadID tid,
+                     unsigned latency, bool wake, bool deferred = false);
+
+    /**
+     * Cancel pending prediction publishes for every instruction up to and
+     * including `seqNum`.  Called from commit (for retired instructions) and
+     * from squash, so a delayed publish can never touch a physical register
+     * that has been freed or re-allocated.
+     */
+    void lvpCancelPendingUpTo(InstSeqNum seqNum);
+
+    /** Cancel pending publishes for instructions younger than `seqNum`
+     *  (the last committed instruction) after a squash. */
+    void lvpCancelPendingFrom(InstSeqNum seqNum);
+
   private:
     /** Sends commit proper information for a squash due to a branch
      * mispredict.
      */
     void squashDueToBranch(const DynInstPtr &inst, ThreadID tid);
-
-    /** Sends commit proper information for a squash due to a memory order
-     * violation.
-     */
-    void squashDueToMemOrder(const DynInstPtr &inst, ThreadID tid);
 
     /** Sets Dispatch to blocked, and signals back to other stages to block. */
     void block(ThreadID tid);
@@ -417,6 +449,28 @@ class IEW
 
     /** Maximum size of the skid buffer. */
     unsigned skidBufferMax;
+
+    /**
+     * A prediction whose latency has not yet elapsed.  Instead of a
+     * per-instruction SimEvent (whose lifetime is hard to bound relative to
+     * physical-register recycling), IEW keeps a tiny map from sequence number
+     * to the outstanding publish and services it from tick().  Commit and
+     * squash remove entries explicitly, so a publish can only ever fire for
+     * an instruction that is still in flight and owns its destination.
+     */
+    struct LVPPendingPublish
+    {
+        DynInstPtr inst;
+        RegVal value = 0;
+        ThreadID tid = 0;
+        bool wake = false;
+        bool deferred = false;
+        Tick readyTick = 0;
+    };
+    std::unordered_map<InstSeqNum, LVPPendingPublish> lvpPending;
+
+    /** Publish every prediction whose latency has elapsed. */
+    void lvpServicePending();
 
 
     struct IEWStats : public statistics::Group

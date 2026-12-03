@@ -48,9 +48,12 @@
 #include "cpu/o3/limits.hh"
 #include "cpu/o3/lsq.hh"
 #include "debug/Activity.hh"
+#include "debug/EgDiff.hh"
 #include "debug/HtmCpu.hh"
 #include "debug/IEW.hh"
 #include "debug/LSQUnit.hh"
+#include "debug/LVP.hh"
+#include "debug/SpaceSpec.hh"
 #include "mem/packet.hh"
 #include "mem/request.hh"
 
@@ -105,6 +108,12 @@ LSQUnit::completeDataAccess(PacketPtr pkt)
 {
     LSQRequest *request = dynamic_cast<LSQRequest *>(pkt->senderState);
     DynInstPtr inst = request->instruction();
+
+    if (inst->isLoad() && !inst->isSquashed()) {
+        DPRINTF(EgDiff, "[tick:%llu] load-complete PC %#x sn:%llu "
+                "addr %#x\n", curTick(), inst->pcState().instAddr(),
+                inst->seqNum, pkt->getAddr());
+    }
 
     // hardware transactional memory
     // sanity check
@@ -618,7 +627,23 @@ LSQUnit::executeLoad(const DynInstPtr &inst)
         return NoFault;
     }
 
+    DPRINTF(EgDiff, "[tick:%llu] load-request PC %#x sn:%llu addr %#x\n",
+            curTick(), inst->pcState().instAddr(), inst->seqNum,
+            inst->effAddrValid() ? inst->physEffAddr : 0);
+
     load_fault = inst->initiateAcc();
+
+    DPRINTF(EgDiff, "[tick:%llu] load-sent PC %#x sn:%llu addr %#x\n",
+            curTick(), inst->pcState().instAddr(), inst->seqNum,
+            inst->savedRequest ? inst->savedRequest->getVaddr() : 0);
+
+    // SpaceSpec: the request is NOT tagged here.  initiateAcc() has already
+    // created the Request *and sent the packet* by the time it returns, so
+    // setting the flag afterwards is a race against the fill coming back --
+    // some fills observe the tag and some do not, which is to say the
+    // mechanism engages nondeterministically.  The tag is applied in
+    // LSQUnit::applyShadowTag(), which the request calls just before handing
+    // its packets to the cache.
 
     if (load_fault == NoFault && !inst->readMemAccPredicate()) {
         assert(inst->readPredicate());
@@ -731,6 +756,20 @@ LSQUnit::executeStore(const DynInstPtr &store_inst)
 
         ++storesToWB;
     }
+
+    // ---- LVP: Notify CVU of store address for invalidation ----
+    if (cpu->lvp && cpu->lvp->isEnabled() &&
+        store_inst->effAddrValid()) {
+        DPRINTF(LVP, "[tid:%d] Store addr %#x notified to CVU "
+                "[sn:%llu]\n",
+                store_inst->threadNumber,
+                store_inst->effAddr,
+                store_inst->seqNum);
+        cpu->lvp->processStoreAddress(
+            store_inst->threadNumber,
+            store_inst->effAddr);
+    }
+    // ---- End LVP ----
 
     return checkViolations(loadIt, store_inst);
 
@@ -1154,6 +1193,134 @@ LSQUnit::writeback(const DynInstPtr &inst, PacketPtr pkt)
 
     iewStage->activityThisCycle();
 
+    // ---- LVP: Verify prediction at load writeback ----
+    if (inst->isLoad() && inst->lvpPredicted() &&
+        !inst->lvpIsVerified() && inst->fault == NoFault &&
+        cpu->lvp && cpu->lvp->isEnabled() &&
+        !cpu->lvp->isEgDiff()) {
+
+        inst->lvpSetVerified();
+
+        ThreadID tid = inst->threadNumber;
+        Addr instPC = inst->pcState().instAddr();
+        Addr loadAddr = inst->effAddr;
+
+        // Read the actual value from the physical register
+        // (completeAcc has already written it)
+        RegVal actualVal = 0;
+        if (inst->numDestRegs() > 0) {
+            PhysRegIdPtr destReg = inst->renamedDestIdx(0);
+            if (destReg && !destReg->is(InvalidRegClass)) {
+                actualVal = cpu->getReg(destReg, tid);
+            }
+        }
+
+        RegVal predictedVal = inst->lvpPredictedVal();
+        lvp::LVPClassification cls = inst->lvpClassification();
+
+        // Deferred 8-byte guard: at dispatch, effSize was unknown.
+        // Now enforce the FLOP rule: 8-byte loads only predict zero.
+        bool sizeIneligible = (inst->effSize == 8 &&
+                               predictedVal != 0);
+
+        if (sizeIneligible) {
+            DPRINTF(LVP, "[tid:%d] LVP deferred 8-byte guard: "
+                    "PC %#x [sn:%llu] effSize=8, val=%#x "
+                    "→ forced squash\n",
+                    tid, instPC, inst->seqNum, predictedVal);
+            // Force a mismatch so verifyPrediction resets the LCT
+            predictedVal = ~actualVal;
+        }
+
+        bool correct = cpu->lvp->verifyPrediction(
+            tid, instPC, loadAddr, actualVal,
+            predictedVal, cls);
+
+        if (!correct) {
+            DPRINTF(LVP, "[tid:%d] LVP MISMATCH: PC %#x "
+                    "[sn:%llu] predicted=%#x actual=%#x → SQUASH\n",
+                    tid, instPC, inst->seqNum,
+                    predictedVal, actualVal);
+
+            // Trigger pipeline squash — same mechanism as
+            // memory ordering violations
+            iewStage->squashDueToMemOrder(inst, tid);
+        } else {
+            DPRINTF(LVP, "[tid:%d] LVP CORRECT: PC %#x "
+                    "[sn:%llu] val=%#x\n",
+                    tid, instPC, inst->seqNum, actualVal);
+
+            // Track in CVU for store-invalidation monitoring
+            unsigned lvptIdx = cpu->lvp->getLVPTIndex(instPC, tid);
+            cpu->lvp->processConstLoadAddress(
+                tid, instPC, loadAddr, lvptIdx);
+        }
+    }
+
+    // Also update the LVPT for non-predicted loads (training)
+    if (inst->isLoad() && !inst->lvpPredicted() &&
+        inst->fault == NoFault &&
+        cpu->lvp && cpu->lvp->isEnabled() &&
+        !cpu->lvp->isEgDiff()) {
+
+        ThreadID tid = inst->threadNumber;
+        Addr instPC = inst->pcState().instAddr();
+
+        // Read actual value
+        RegVal actualVal = 0;
+        if (inst->numDestRegs() > 0) {
+            PhysRegIdPtr destReg = inst->renamedDestIdx(0);
+            if (destReg && !destReg->is(InvalidRegClass)) {
+                actualVal = cpu->getReg(destReg, tid);
+            }
+        }
+
+        // Use trainLoad to check against previously stored value
+        // and update LCT counter appropriately
+        cpu->lvp->trainLoad(tid, instPC, actualVal);
+    }
+    // ---- End LVP ----
+
+    // ---- EgDiff: complete-load verification / deferred wakeup ----
+    //
+    // Every tracked load reports its actual value so the speculative GVQ can
+    // record it (enabling deferred wakeups for younger dependent loads) and
+    // verify any prediction.  On a mismatch the load (and younger
+    // instructions) are squashed; the non-speculative NVQ / predictor table
+    // are updated only when the re-fetched load commits, which is what makes
+    // the trained entry survive a misprediction.
+    if (inst->isLoad() && inst->fault == NoFault &&
+        inst->numDestRegs() > 0 &&
+        cpu->lvp && cpu->lvp->isEnabled() && cpu->lvp->isEgDiff() &&
+        !inst->lvpIsVerified()) {
+
+        inst->lvpSetVerified();
+
+        ThreadID ltid = inst->threadNumber;
+        RegVal actualVal = 0;
+        if (inst->numDestRegs() > 0) {
+            PhysRegIdPtr destReg = inst->renamedDestIdx(0);
+            if (destReg && !destReg->is(InvalidRegClass))
+                actualVal = cpu->getReg(destReg, ltid);
+        }
+
+        void *wakeRaw = nullptr;
+        lvp::EgDiffPredictResult wakeRes;
+        bool ok = cpu->lvp->completeLoad(inst->seqNum, actualVal,
+                                         wakeRaw, wakeRes);
+
+        if (!ok) {
+            DPRINTF(LVP, "[tid:%d] EgDiff MISMATCH: PC %s [sn:%llu] "
+                    "actual=%#x -> SQUASH\n", ltid, inst->pcState(),
+                    inst->seqNum, actualVal);
+            iewStage->squashDueToMemOrder(inst, ltid);
+        } else if (wakeRaw) {
+            iewStage->lvpWakeDeferred(static_cast<DynInst *>(wakeRaw),
+                                      wakeRes.value);
+        }
+    }
+    // ---- End EgDiff ----
+
     // see if this load changed the PC
     iewStage->checkMisprediction(inst);
 }
@@ -1329,6 +1496,20 @@ LSQUnit::dumpInsts() const
 void LSQUnit::schedule(Event& ev, Tick when) { cpu->schedule(ev, when); }
 
 BaseMMU *LSQUnit::getMMUPtr() { return cpu->mmu; }
+
+void
+LSQUnit::applyShadowTag(LSQ::LSQRequest *req, std::uint64_t seq_num,
+                        bool is_load)
+{
+    if (!cpu->shadowCache || !cpu->shadowCache->interceptEnabled() ||
+        !is_load) {
+        return;
+    }
+
+    req->setShadowFill(seq_num);
+
+    DPRINTF(SpaceSpec, "tagged shadow fill for [sn:%llu]\n", seq_num);
+}
 
 unsigned int
 LSQUnit::cacheLineSize()

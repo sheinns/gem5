@@ -182,6 +182,9 @@ class CacheBlk : public TaggedEntry
         if (other.wasPrefetched()) {
             setPrefetched();
         }
+        if (other.wasShadowInstalled()) {
+            setShadowInstalled();
+        }
         setCoherenceBits(other.coherence);
         setTaskId(other.getTaskId());
         setPartitionId(other.getPartitionId());
@@ -204,6 +207,7 @@ class CacheBlk : public TaggedEntry
         TaggedEntry::invalidate();
 
         clearPrefetched();
+        clearShadowInstalled();
         clearCoherenceBits(AllBits);
 
         setTaskId(context_switch_task_id::Unknown);
@@ -259,6 +263,49 @@ class CacheBlk : public TaggedEntry
 
     /** Marks this blocks as a recently prefetched block. */
     void setPrefetched() { _prefetched = true; }
+
+    /**
+     * SpaceSpec: was this block installed by promoting a line out of a
+     * ShadowCache, rather than by a normal fill response?
+     *
+     * It marks a block that is currently clean and can therefore be dropped
+     * without a writeback.  The refinements below are worth stating because
+     * the original rationale for this marker was wrong.
+     *
+     * The fill that fed the shadow still sent a request through the crossbar
+     * and received a response through it, and SnoopFilter::updateResponse()
+     * sets this cache's holder bit from that response.  The filter therefore
+     * *does* know this cache holds the line, even though the cache did not
+     * install it at fill time.  A CleanEvict or WritebackDirty for a promoted
+     * line is accepted, not rejected.
+     *
+     * The marker is now used only to keep a clean promoted line from being
+     * announced unnecessarily, and to catch a promoted line that was quietly
+     * made dirty.  A dirty promoted line cannot be dropped, so setDirty()
+     * clears the marker; from the first write on it is an ordinary block.
+     */
+    bool wasShadowInstalled() const { return _shadowInstalled; }
+
+    /** Mark this block as installed via ShadowCache promotion. */
+    void setShadowInstalled() { _shadowInstalled = true; }
+
+    /** Clear the SpaceSpec promotion marker. */
+    void clearShadowInstalled() { _shadowInstalled = false; }
+
+    /**
+     * Mark the block dirty.
+     *
+     * A dirty block must be written back, so it can no longer be treated as a
+     * clean promoted line.  Clearing the marker here is what keeps the
+     * "promoted lines stay clean" invariant true: every path that dirties a
+     * block -- a plain store, a swap/atomic, a store-conditional, or a
+     * cache-to-cache fill -- goes through this function.
+     */
+    void setDirty()
+    {
+        clearShadowInstalled();
+        setCoherenceBits(DirtyBit);
+    }
 
     /**
      * Get tick at which block's data will be available for access.
@@ -506,6 +553,9 @@ class CacheBlk : public TaggedEntry
 
     /** Whether this block is an unaccessed hardware prefetch. */
     bool _prefetched = 0;
+
+    /** SpaceSpec: installed via ShadowCache promotion, not a fill response. */
+    bool _shadowInstalled = false;
 };
 
 /**

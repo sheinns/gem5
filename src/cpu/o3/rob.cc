@@ -453,6 +453,29 @@ ROB::updateTail()
 void
 ROB::squash(InstSeqNum squash_num, ThreadID tid)
 {
+    // ---- SpaceSpec: discard shadow lines owned by squashed loads ----
+    //
+    // squash_num is already the exclusive bound of what survives: Commit
+    // decrements it when the squashing instruction itself is included, which
+    // IEW::squashDueToMemOrder does for an LVP mismatch.  So discarding every
+    // entry whose owner is at or above that bound matches the pipeline
+    // exactly, including the violating load itself.
+    //
+    // Hooking here rather than at each squash source means branch
+    // mispredictions, LVP mismatches, memory-order violations, traps and TC
+    // squashes are all covered by one place.
+    if (cpu->shadowCache) {
+        cpu->shadowCache->discardFrom(squash_num,
+                                      cpu->getContext(tid)->contextId());
+    }
+
+    // ---- EgDiff: drop speculative GVQ state for squashed loads ----
+    // Only the speculative queue is rolled back; the committed NVQ and the
+    // prediction table deliberately survive a squash.
+    if (cpu->lvp && cpu->lvp->isEnabled() && cpu->lvp->isEgDiff()) {
+        cpu->lvp->squashFrom(squash_num);
+    }
+
     if (isEmpty(tid)) {
         DPRINTF(ROB, "Does not need to squash due to being empty "
                 "[sn:%llu]\n",

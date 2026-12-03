@@ -62,6 +62,7 @@
 #include "cpu/reg_class.hh"
 #include "cpu/static_inst.hh"
 #include "cpu/translation.hh"
+#include "cpu/lvp/lvp_enums.hh"
 #include "debug/HtmCpu.hh"
 
 namespace gem5
@@ -216,6 +217,24 @@ class DynInst : public ExecContext, public RefCounted
      * the instruction is out of its speculative state.
      */
     std::vector<short> _destMiscRegIdx;
+
+    /////////////////////// LVP State //////////////////////
+    /** LVP classification for this load instruction. */
+    lvp::LVPClassification _lvpClassification =
+        lvp::LVPClassification::StrongUnpredictable;
+    /** Predicted value from the LVP. */
+    RegVal _lvpPredictedVal = 0;
+    /** Whether the LVP made a prediction for this instruction. */
+    bool _lvpPredicted = false;
+    /**
+     * A prediction has been computed but its value is not yet visible (the
+     * normal/deferred latency has not elapsed).  While this is set the value
+     * must not be treated as ready: the IQ must not mark the destination
+     * ready and the scoreboard/PRF must not be touched.
+     */
+    bool _lvpPredictionPending = false;
+    /** Whether the LVP prediction has been verified. */
+    bool _lvpVerified = false;
 
     size_t _numSrcs;
     size_t _numDests;
@@ -1204,6 +1223,57 @@ class DynInst : public ExecContext, public RefCounted
         cpu->setReg(reg, val, threadNumber);
         setResult(reg->regClass(), val);
     }
+
+    /////////////////////// LVP Interface //////////////////////
+    /** Set the LVP prediction result. */
+    void
+    setLVPPrediction(lvp::LVPClassification cls, RegVal val)
+    {
+        _lvpClassification = cls;
+        _lvpPredictedVal = val;
+        _lvpPredicted = true;
+        // Publishing makes the value visible, so it is no longer pending.
+        _lvpPredictionPending = false;
+    }
+
+    /** Whether the LVP predicted a value for this load. */
+    bool lvpPredicted() const { return _lvpPredicted; }
+
+    /**
+     * Mark a computed prediction as not yet visible (latency still running).
+     * The IQ uses this to keep the destination not-ready at dispatch.
+     */
+    void setLVPPredictionPending() { _lvpPredictionPending = true; }
+    void clearLVPPredictionPending() { _lvpPredictionPending = false; }
+    bool lvpPredictionPending() const { return _lvpPredictionPending; }
+
+    /** A prediction value is visible to consumers right now. */
+    bool lvpPredictionAvailable() const
+    {
+        return _lvpPredicted && !_lvpPredictionPending;
+    }
+
+    /** Get the LVP classification. */
+    lvp::LVPClassification lvpClassification() const
+    {
+        return _lvpClassification;
+    }
+
+    /** Get the LVP predicted value. */
+    RegVal lvpPredictedVal() const { return _lvpPredictedVal; }
+
+    /** Whether the LVP classified this as Constant. */
+    bool
+    lvpIsConstant() const
+    {
+        return _lvpClassification == lvp::LVPClassification::Constant;
+    }
+
+    /** Mark the LVP prediction as verified. */
+    void lvpSetVerified() { _lvpVerified = true; }
+
+    /** Whether the LVP prediction has been verified. */
+    bool lvpIsVerified() const { return _lvpVerified; }
 };
 
 } // namespace o3

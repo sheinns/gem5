@@ -1073,8 +1073,6 @@ InstructionQueue::commit(const InstSeqNum &inst, ThreadID tid)
 int
 InstructionQueue::wakeDependents(const DynInstPtr &completed_inst)
 {
-    int dependents = 0;
-
     // The instruction queue here takes care of both floating and int ops
     if (completed_inst->isFloating()) {
         iqIOStats.fpInstQueueWakeupAccesses++;
@@ -1108,6 +1106,14 @@ InstructionQueue::wakeDependents(const DynInstPtr &completed_inst)
         memDepUnit[tid].completeInst(completed_inst);
     }
 
+    return wakeRegDependents(completed_inst.get());
+}
+
+int
+InstructionQueue::wakeRegDependents(DynInst *completed_inst, bool isDeferred)
+{
+    int dependents = 0;
+
     for (int dest_reg_idx = 0;
          dest_reg_idx < completed_inst->numDestRegs();
          dest_reg_idx++)
@@ -1123,15 +1129,30 @@ InstructionQueue::wakeDependents(const DynInstPtr &completed_inst)
             continue;
         }
 
-        // Avoid waking up dependents if the register is pinned
-        dest_reg->decrNumPinnedWritesToComplete();
-        if (dest_reg->isPinned())
-            completed_inst->setPinnedRegsWritten();
+        if (isDeferred) {
+            // A deferred value wakeup happens before the load has written its
+            // register.  Leave the pinned-write accounting (and any pinned
+            // destination) for the real writeback, otherwise the write and
+            // completion counters would be decremented twice and DynInst
+            // squash recovery would be perturbed.
+            if (dest_reg->isPinned() ||
+                dest_reg->getNumPinnedWritesToComplete() != 1) {
+                continue;
+            }
+        } else {
+            // Avoid waking up dependents if the register is pinned.  Guard the
+            // decrement so a deferred wakeup followed by the real writeback
+            // does not underflow the counter to -1.
+            if (dest_reg->getNumPinnedWritesToComplete() > 0)
+                dest_reg->decrNumPinnedWritesToComplete();
+            if (dest_reg->isPinned())
+                completed_inst->setPinnedRegsWritten();
 
-        if (dest_reg->getNumPinnedWritesToComplete() != 0) {
-            DPRINTF(IQ, "Reg %d [%s] is pinned, skipping\n",
-                    dest_reg->index(), dest_reg->className());
-            continue;
+            if (dest_reg->getNumPinnedWritesToComplete() != 0) {
+                DPRINTF(IQ, "Reg %d [%s] is pinned, skipping\n",
+                        dest_reg->index(), dest_reg->className());
+                continue;
+            }
         }
 
         DPRINTF(IQ, "Waking any dependents on register %i (%s).\n",
@@ -1528,7 +1549,17 @@ InstructionQueue::addToProducers(const DynInstPtr &new_inst)
         dependGraph.setInst(dest_reg->flatIndex(), new_inst);
 
         // Mark the scoreboard to say it's not yet ready.
-        regScoreboard[dest_reg->flatIndex()] = false;
+        // LVP: If this is a speculatively predicted load, the value
+        // is already available, so we mark it as ready.  A prediction
+        // whose latency has not yet elapsed (pending) is *not* available:
+        // the destination must stay not-ready until the publish stage
+        // writes the PRF and wakes dependents, otherwise consumers would
+        // read stale physical-register data.
+        if (new_inst->lvpPredictionAvailable()) {
+            regScoreboard[dest_reg->flatIndex()] = true;
+        } else {
+            regScoreboard[dest_reg->flatIndex()] = false;
+        }
     }
 }
 
